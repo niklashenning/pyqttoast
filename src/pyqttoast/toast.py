@@ -5,11 +5,98 @@ from qtpy.QtGui import QGuiApplication, QScreen
 from qtpy.QtCore import Qt, QPropertyAnimation, QPoint, QTimer, QSize, QMargins, QRect, Signal
 from qtpy.QtGui import QPixmap, QIcon, QFont, QFontMetrics
 from qtpy.QtWidgets import QDialog, QPushButton, QLabel, QGraphicsOpacityEffect, QWidget
-from .toast_enums import ToastPreset, ToastIcon, ToastPosition, ToastButtonAlignment
+from .toast_enums import ToastPreset, ToastIcon, ToastPosition, ToastButtonAlignment, ToastAnimationDirection
 from .utils import Utils
 from .icon_utils import IconUtils
 from .drop_shadow import DropShadow
 from .constants import *
+
+
+class MarginManager:
+
+    def __init__(self, toast_instance):
+        """Initialize the margin manager
+
+        :param toast_instance: Toast instance
+        """
+        self.toast = toast_instance
+        self._margin_attrs = {
+            'content': '_Toast__margins',
+            'icon': '_Toast__icon_margins',
+            'icon_section': '_Toast__icon_section_margins',
+            'text_section': '_Toast__text_section_margins',
+            'close_button': '_Toast__close_button_margins'
+        }
+
+    def get(self, margin_type: str = 'content') -> QMargins:
+        """Get margin object for specified type
+
+        :param margin_type: Type of margin ('content', 'icon', 'icon_section', 'text_section', 'close_button')
+        :return: QMargins object
+        """
+        attr_name = self._margin_attrs.get(margin_type, self._margin_attrs['content'])
+        return getattr(self.toast, attr_name)
+
+    def set(self, margins, margin_type: str = 'content'):
+        """Set margins with flexible input types
+
+        :param margins: Can be QMargins, int (all sides), tuple (left,top,right,bottom), or dict
+        :param margin_type: Type of margin to set
+        """
+        if self.toast._Toast__used:
+            return
+
+        attr_name = self._margin_attrs.get(margin_type, self._margin_attrs['content'])
+
+        # Convert various input types to QMargins
+        if isinstance(margins, QMargins):
+            new_margins = margins
+        elif isinstance(margins, int):
+            # Single value for all sides
+            new_margins = QMargins(margins, margins, margins, margins)
+        elif isinstance(margins, (tuple, list)) and len(margins) == 4:
+            # (left, top, right, bottom)
+            new_margins = QMargins(*margins)
+        elif isinstance(margins, (tuple, list)) and len(margins) == 2:
+            # (horizontal, vertical)
+            h, v = margins
+            new_margins = QMargins(h, v, h, v)
+        elif isinstance(margins, dict):
+            # {'left': 10, 'top': 5, 'right': 10, 'bottom': 5}
+            current = getattr(self.toast, attr_name)
+            new_margins = QMargins(
+                margins.get('left', current.left()),
+                margins.get('top', current.top()),
+                margins.get('right', current.right()),
+                margins.get('bottom', current.bottom())
+            )
+        else:
+            raise ValueError(f"Invalid margins type: {type(margins)}")
+
+        setattr(self.toast, attr_name, new_margins)
+
+    def adjust(self, margin_type: str = 'content', **kwargs):
+        """Adjust specific sides of margins
+
+        :param margin_type: Type of margin to adjust
+        :param kwargs: left, top, right, bottom values to adjust
+        """
+        if self.toast._Toast__used:
+            return
+
+        current = self.get(margin_type)
+        new_margins = QMargins(
+            kwargs.get('left', current.left()),
+            kwargs.get('top', current.top()),
+            kwargs.get('right', current.right()),
+            kwargs.get('bottom', current.bottom())
+        )
+
+        attr_name = self._margin_attrs[margin_type]
+        setattr(self.toast, attr_name, new_margins)
+
+
+
 
 
 class Toast(QDialog):
@@ -18,7 +105,7 @@ class Toast(QDialog):
     __maximum_on_screen = 3
     __spacing = 10
     __offset_x = 20
-    __offset_y = 45
+    __offset_y = 50
     __position_relative_to_widget = None
     __move_position_with_widget = True
     __always_on_main_screen = False
@@ -27,6 +114,9 @@ class Toast(QDialog):
 
     __currently_shown = []
     __queue = []
+
+    # CSS cache for better performance
+    __css_cache = None
 
     # Close event
     closed = Signal()
@@ -57,6 +147,7 @@ class Toast(QDialog):
         self.__fade_in_duration = 250
         self.__fade_out_duration = 250
         self.__reset_duration_on_hover = True
+        self.__animation_direction = ToastAnimationDirection.AUTO
         self.__stay_on_top = True
         self.__border_radius = 0
         self.__background_color = DEFAULT_BACKGROUND_COLOR
@@ -74,11 +165,24 @@ class Toast(QDialog):
         self.__text_section_margins = QMargins(0, 0, 15, 0)
         self.__close_button_margins = QMargins(0, -8, 0, -8)
         self.__text_section_spacing = 8
+        self.__multiline = False
+
+        # Create modern margin manager
+        self.margins = MarginManager(self)
 
         self.__elapsed_time = 0
         self.__fading_out = False
         self.__used = False
         self.__watched_widgets = []
+        self.__manual_duration_bar_value = None  # Used to track manually set progress value
+        self.__widget_event_filter_installed = False  # Track event filter state
+        self.__watched_widgets_event_filters_installed = False  # Track watched widgets event filter state
+        self.__cached_stylesheets = {}  # Cache for generated stylesheets
+
+        # Animation and timer references for proper cleanup
+        self.__pos_animation = None
+        self.__fade_in_animation = None
+        self.__fade_out_animation = None
 
         # Window settings
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -106,6 +210,9 @@ class Toast(QDialog):
 
         # Text label
         self.__text_label = QLabel(self.__toast_widget)
+        self.__text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.__text_label.setOpenExternalLinks(True)
+        self.__text_label.setTextFormat(Qt.TextFormat.RichText)
 
         # Icon (QPushButton instead of QLabel to get better icon quality)
         self.__icon_widget = QPushButton(self.__toast_widget)
@@ -158,8 +265,13 @@ class Toast(QDialog):
         self.__duration_bar_timer = QTimer(self)
         self.__duration_bar_timer.timeout.connect(self.__update_duration_bar)
 
-        # Apply stylesheet
-        self.setStyleSheet(open(Utils.get_current_directory() + '/css/toast.css').read())
+        # Apply stylesheet (with caching for better performance)
+        if Toast.__css_cache is None:
+            import os
+            css_path = os.path.join(Utils.get_current_directory(), 'css', 'toast.css')
+            with open(css_path, 'r') as css_file:
+                Toast.__css_cache = css_file.read()
+        self.setStyleSheet(Toast.__css_cache)
 
         # Install event filters if position relative to widget and moving with widget
         if Toast.__position_relative_to_widget and Toast.__move_position_with_widget:
@@ -238,35 +350,41 @@ class Toast(QDialog):
             # Calculate position and show (animate position too if not first notification)
             x, y = self.__calculate_position()
 
-            # If not first toast on screen, also do a fade down/up animation
+            # If not first toast on screen, also do a slide animation
             if len(Toast.__currently_shown) > 1:
-                # Calculate offset if predecessor toast is still in fade down / up animation
+                # Calculate offset if predecessor toast is still in animation
                 predecessor_toast = Toast.__currently_shown[Toast.__currently_shown.index(self) - 1]
                 predecessor_target_x, predecessor_target_y = predecessor_toast.__calculate_position()
                 predecessor_target_difference_y = abs(predecessor_toast.y() - predecessor_target_y)
 
-                # Calculate start position of fade down / up animation based on position
-                if (Toast.__position == ToastPosition.BOTTOM_RIGHT
-                        or Toast.__position == ToastPosition.BOTTOM_LEFT
-                        or Toast.__position == ToastPosition.BOTTOM_MIDDLE):
-                    self.move(x, y - int(self.height() / 1.5) - predecessor_target_difference_y)
+                # Calculate start position based on animation direction
+                start_x, start_y = self.__calculate_animation_start_position(x, y, predecessor_target_difference_y)
+                self.move(start_x, start_y)
 
-                elif (Toast.__position == ToastPosition.TOP_RIGHT
-                      or Toast.__position == ToastPosition.TOP_LEFT
-                      or Toast.__position == ToastPosition.TOP_MIDDLE
-                      or Toast.__position == ToastPosition.CENTER):
-                    self.move(x, y + int(self.height() / 1.5) + predecessor_target_difference_y)
-
-                # Start fade down / up animation
+                # Start slide animation
+                self.__cleanup_animation('pos')
                 self.__pos_animation = QPropertyAnimation(self, b"pos")
                 self.__pos_animation.setEndValue(QPoint(x, y))
                 self.__pos_animation.setDuration(self.__fade_in_duration)
                 self.__pos_animation.start()
             else:
-                self.move(x, y)
+                # For first toast, also apply animation if not FADE_ONLY
+                if self.__animation_direction != ToastAnimationDirection.FADE_ONLY:
+                    start_x, start_y = self.__calculate_animation_start_position(x, y, 0)
+                    self.move(start_x, start_y)
+
+                    # Start slide animation
+                    self.__cleanup_animation('pos')
+                    self.__pos_animation = QPropertyAnimation(self, b"pos")
+                    self.__pos_animation.setEndValue(QPoint(x, y))
+                    self.__pos_animation.setDuration(self.__fade_in_duration)
+                    self.__pos_animation.start()
+                else:
+                    self.move(x, y)
 
             # Fade in
             super().show()
+            self.__cleanup_animation('fade_in')
             self.__fade_in_animation = QPropertyAnimation(self.__opacity_effect, b"opacity")
             self.__fade_in_animation.setDuration(self.__fade_in_duration)
             self.__fade_in_animation.setStartValue(0)
@@ -283,15 +401,34 @@ class Toast(QDialog):
     def hide(self):
         """Start hiding process of the toast notification"""
 
+        self.__used = True
+
         if not self.__fading_out:
             self.__fading_out = True
             if self.__duration != 0:
                 self.__duration_timer.stop()
             self.__fade_out()
 
-    def __fade_out(self):
-        """Start the fade out animation"""
+    def __cleanup_animation(self, animation_type):
+        """Clean up existing animation to prevent memory leaks"""
+        if animation_type == 'pos' and self.__pos_animation:
+            self.__pos_animation.stop()
+            self.__pos_animation.deleteLater()
+            self.__pos_animation = None
+        elif animation_type == 'fade_in' and self.__fade_in_animation:
+            self.__fade_in_animation.stop()
+            self.__fade_in_animation.deleteLater()
+            self.__fade_in_animation = None
+        elif animation_type == 'fade_out' and self.__fade_out_animation:
+            self.__fade_out_animation.stop()
+            self.__fade_out_animation.deleteLater()
+            self.__fade_out_animation = None
 
+    def __fade_out(self):
+        """Start the fade out animation with optional slide out"""
+
+        # Start opacity fade out animation
+        self.__cleanup_animation('fade_out')
         self.__fade_out_animation = QPropertyAnimation(self.__opacity_effect, b"opacity")
         self.__fade_out_animation.setDuration(self.__fade_out_duration)
         self.__fade_out_animation.setStartValue(1)
@@ -299,18 +436,46 @@ class Toast(QDialog):
         self.__fade_out_animation.finished.connect(self.__hide)
         self.__fade_out_animation.start()
 
+        # Add slide out animation if not FADE_ONLY
+        if self.__animation_direction != ToastAnimationDirection.FADE_ONLY:
+            current_x, current_y = self.x(), self.y()
+            end_x, end_y = self.__calculate_animation_end_position(current_x, current_y)
+
+            if end_x != current_x or end_y != current_y:
+                self.__cleanup_animation('pos')
+                self.__pos_animation = QPropertyAnimation(self, b"pos")
+                self.__pos_animation.setStartValue(QPoint(current_x, current_y))
+                self.__pos_animation.setEndValue(QPoint(end_x, end_y))
+                self.__pos_animation.setDuration(self.__fade_out_duration)
+                self.__pos_animation.start()
+
+    def __cleanup_resources(self):
+        """Clean up all resources to prevent memory leaks"""
+        # Clean up animations
+        self.__cleanup_animation('pos')
+        self.__cleanup_animation('fade_in')
+        self.__cleanup_animation('fade_out')
+
+        # Stop timers
+        if self.__duration_timer.isActive():
+            self.__duration_timer.stop()
+        if self.__duration_bar_timer.isActive():
+            self.__duration_bar_timer.stop()
+
+        # Remove event filters
+        self.__remove_widget_event_filter()
+        self.__remove_watched_widgets_event_filters()
+
     def __hide(self):
         """Hide the toast notification"""
 
+        self.__cleanup_resources()
         self.close()
 
         if self in Toast.__currently_shown:
             Toast.__currently_shown.remove(self)
             self.__elapsed_time = 0
             self.__fading_out = False
-
-            # Emit signal
-            self.closed.emit()
 
             # Update every other currently shown notification
             for toast in Toast.__currently_shown:
@@ -322,8 +487,14 @@ class Toast(QDialog):
             timer.timeout.connect(Toast.__show_next_in_queue)
             timer.start(self.__fade_in_duration)
 
+            # Emit signal
+            self.closed.emit()
+
     def __update_duration_bar(self):
         """Update the duration bar chunk with the elapsed time"""
+
+        # Clear manually set progress value
+        self.__manual_duration_bar_value = None
 
         self.__elapsed_time += DURATION_BAR_UPDATE_INTERVAL
 
@@ -331,9 +502,22 @@ class Toast(QDialog):
             self.__duration_bar_timer.stop()
             return
 
-        new_chunk_width = math.floor(self.__duration_bar_container.width()
-                                     - self.__elapsed_time / self.__duration
-                                     * self.__duration_bar_container.width())
+        new_chunk_width = math.floor(
+            self.__duration_bar_container.width()
+            - self.__elapsed_time / self.__duration * self.__duration_bar_container.width()
+        )
+        self.__duration_bar_chunk.setFixedWidth(new_chunk_width)
+
+    def __set_duration_bar(self, fraction):
+        """Set the width of the duration bar chunk with the specified fraction"""
+
+        if self.__duration_bar_timer.isActive():
+            self.__duration_bar_timer.stop()
+
+        # Save manually set progress value
+        self.__manual_duration_bar_value = fraction
+
+        new_chunk_width = math.floor(fraction * self.__duration_bar_container.width())
         self.__duration_bar_chunk.setFixedWidth(new_chunk_width)
 
     def __update_position_xy(self, animate: bool = True):
@@ -346,6 +530,7 @@ class Toast(QDialog):
         position = QPoint(x, y)
 
         # Animate position change
+        self.__cleanup_animation('pos')
         self.__pos_animation = QPropertyAnimation(self, b"pos")
         self.__pos_animation.setEndValue(position)
         self.__pos_animation.setDuration(UPDATE_POSITION_DURATION if animate else 0)
@@ -361,6 +546,7 @@ class Toast(QDialog):
         position = QPoint(x, self.y())
 
         # Animate position change
+        self.__cleanup_animation('pos')
         self.__pos_animation = QPropertyAnimation(self, b"pos")
         self.__pos_animation.setEndValue(position)
         self.__pos_animation.setDuration(UPDATE_POSITION_DURATION if animate else 0)
@@ -376,6 +562,7 @@ class Toast(QDialog):
         position = QPoint(self.x(), y)
 
         # Animate position change
+        self.__cleanup_animation('pos')
         self.__pos_animation = QPropertyAnimation(self, b"pos")
         self.__pos_animation.setEndValue(position)
         self.__pos_animation.setDuration(UPDATE_POSITION_DURATION if animate else 0)
@@ -480,51 +667,144 @@ class Toast(QDialog):
 
         return x, y
 
+    def __calculate_animation_start_position(self, target_x, target_y, predecessor_offset):
+        """Calculate the starting position for slide-in animation based on animation direction
+
+        :param target_x: final x position
+        :param target_y: final y position
+        :param predecessor_offset: offset from predecessor toast animation
+        :return: tuple of (start_x, start_y)
+        """
+
+        # Determine effective animation direction
+        effective_direction = self.__get_effective_animation_direction()
+
+        if effective_direction == ToastAnimationDirection.FROM_TOP:
+            return target_x, target_y - int(self.height() / 1.5) - predecessor_offset
+        elif effective_direction == ToastAnimationDirection.FROM_BOTTOM:
+            return target_x, target_y + int(self.height() / 1.5) + predecessor_offset
+        elif effective_direction == ToastAnimationDirection.FROM_LEFT:
+            return target_x - int(self.width() / 1.5) - predecessor_offset, target_y
+        elif effective_direction == ToastAnimationDirection.FROM_RIGHT:
+            return target_x + int(self.width() / 1.5) + predecessor_offset, target_y
+        else:  # FADE_ONLY or fallback
+            return target_x, target_y
+
+    def __get_effective_animation_direction(self):
+        """Get the effective animation direction, resolving AUTO based on position
+
+        :return: ToastAnimationDirection enum value
+        """
+
+        if self.__animation_direction != ToastAnimationDirection.AUTO:
+            return self.__animation_direction
+
+        # Auto mode: determine direction based on toast position (backward compatibility)
+        if (Toast.__position == ToastPosition.BOTTOM_RIGHT
+                or Toast.__position == ToastPosition.BOTTOM_LEFT
+                or Toast.__position == ToastPosition.BOTTOM_MIDDLE):
+            return ToastAnimationDirection.FROM_BOTTOM
+        elif (Toast.__position == ToastPosition.TOP_RIGHT
+              or Toast.__position == ToastPosition.TOP_LEFT
+              or Toast.__position == ToastPosition.TOP_MIDDLE
+              or Toast.__position == ToastPosition.CENTER):
+            return ToastAnimationDirection.FROM_TOP
+        else:
+            return ToastAnimationDirection.FROM_TOP  # fallback
+
+    def __calculate_animation_end_position(self, current_x, current_y):
+        """Calculate the ending position for slide-out animation based on animation direction
+
+        :param current_x: current x position
+        :param current_y: current y position
+        :return: tuple of (end_x, end_y)
+        """
+
+        # Determine effective animation direction
+        effective_direction = self.__get_effective_animation_direction()
+
+        if effective_direction == ToastAnimationDirection.FROM_TOP:
+            return current_x, current_y - int(self.height() / 1.5)
+        elif effective_direction == ToastAnimationDirection.FROM_BOTTOM:
+            return current_x, current_y + int(self.height() / 1.5)
+        elif effective_direction == ToastAnimationDirection.FROM_LEFT:
+            return current_x - int(self.width() / 1.5), current_y
+        elif effective_direction == ToastAnimationDirection.FROM_RIGHT:
+            return current_x + int(self.width() / 1.5), current_y
+        else:  # FADE_ONLY or fallback
+            return current_x, current_y
+
     def __setup_ui(self):
         """Calculate best toast size and place and move everything correctly"""
 
         # Update stylesheet
         self.__update_stylesheet()
 
-        # Calculate title and text width and height
+        # Cache font metrics to avoid repeated creation
         title_font_metrics = QFontMetrics(self.__title_font)
-        title_width = title_font_metrics.width(self.__title_label.text())
-        title_height = title_font_metrics.boundingRect(self.__title_label.text()).height()
         text_font_metrics = QFontMetrics(self.__text_font)
-        text_width = text_font_metrics.width(self.__text_label.text())
-        text_height = text_font_metrics.boundingRect(self.__text_label.text()).height()
-        text_section_spacing = self.__text_section_spacing
-        if self.__title == '' or self.__text == '':
-            text_section_spacing = 0
 
-        text_section_height = (self.__text_section_margins.top()
-                               + title_height + text_section_spacing
-                               + text_height + self.__text_section_margins.bottom())
+        # Cache text content to avoid repeated method calls
+        title_text = self.__title_label.text()
+        text_text = self.__text_label.text()
+
+        # Calculate title and text width and height
+        title_width = title_font_metrics.width(title_text) if title_text else 0
+        title_height = title_font_metrics.boundingRect(title_text).height() if title_text else 0
+        text_width = text_font_metrics.width(text_text) if text_text else 0
+        text_height = text_font_metrics.boundingRect(text_text).height() if text_text else 0
+
+        text_section_spacing = self.__text_section_spacing if (self.__title and self.__text) else 0
+
+        if self.__multiline:
+            self.__title_label.setWordWrap(True)
+            self.__text_label.setWordWrap(True)
+            if self.__title:
+                title_size_hint = self.__title_label.sizeHint()
+                title_height = title_size_hint.height()
+                title_width = title_size_hint.width()
+            if self.__text:
+                text_size_hint = self.__text_label.sizeHint()
+                text_height = text_size_hint.height()
+                text_width = text_size_hint.width()
+        else:
+            self.__title_label.setWordWrap(False)
+            self.__text_label.setWordWrap(False)
+
+        # Helper function to calculate text section height
+        def calculate_text_section_height():
+            return (self.__text_section_margins.top() + title_height +
+                   text_section_spacing + text_height + self.__text_section_margins.bottom())
+
+        text_section_height = calculate_text_section_height()
 
         # Calculate duration bar height
-        duration_bar_height = 0 if not self.__show_duration_bar else self.__duration_bar_container.height()
+        duration_bar_height = self.__duration_bar_container.height() if self.__show_duration_bar else 0
 
-        # Calculate icon section width and height
-        icon_section_width = 0
-        icon_section_height = 0
-
+        # Calculate icon section dimensions
         if self.__show_icon:
-            icon_section_width = (self.__icon_section_margins.left()
-                                  + self.__icon_margins.left() + self.__icon_widget.width()
-                                  + self.__icon_margins.right() + self.__icon_separator.width()
-                                  + self.__icon_section_margins.right())
-            icon_section_height = (self.__icon_section_margins.top() + self.__icon_margins.top()
-                                   + self.__icon_widget.height() + self.__icon_margins.bottom()
-                                   + self.__icon_section_margins.bottom())
+            icon_section_width = (self.__icon_section_margins.left() + self.__icon_margins.left() +
+                                 self.__icon_widget.width() + self.__icon_margins.right() +
+                                 self.__icon_separator.width() + self.__icon_section_margins.right())
+            icon_section_height = (self.__icon_section_margins.top() + self.__icon_margins.top() +
+                                  self.__icon_widget.height() + self.__icon_margins.bottom() +
+                                  self.__icon_section_margins.bottom())
+        else:
+            icon_section_width = 0
+            icon_section_height = 0
 
-        # Calculate close button section height
-        close_button_width = self.__close_button.width() if self.__show_close_button else 0
-        close_button_height = self.__close_button.height() if self.__show_close_button else 0
-        close_button_margins = self.__close_button_margins if self.__show_close_button else QMargins(0, 0, 0, 0)
-
-        close_button_section_height = (close_button_margins.top()
-                                       + close_button_height
-                                       + close_button_margins.bottom())
+        # Calculate close button section dimensions
+        if self.__show_close_button:
+            close_button_width = self.__close_button.width()
+            close_button_height = self.__close_button.height()
+            close_button_margins = self.__close_button_margins
+            close_button_section_height = (close_button_margins.top() + close_button_height +
+                                         close_button_margins.bottom())
+        else:
+            close_button_width = 0
+            close_button_height = 0
+            close_button_margins = QMargins(0, 0, 0, 0)
+            close_button_section_height = 0
 
         # Calculate needed width and height
         width = (self.__margins.left() + icon_section_width + self.__text_section_margins.left()
@@ -801,7 +1081,16 @@ class Toast(QDialog):
             self.__duration_bar_container.setFixedWidth(width)
             self.__duration_bar_container.move(0, height - duration_bar_height)
             self.__duration_bar.setFixedWidth(width)
-            self.__duration_bar_chunk.setFixedWidth(width)
+
+            # Set the width of the duration bar chunk
+            if self.__manual_duration_bar_value is not None:
+                # If there's a manually set progress value, use it
+                chunk_width = math.floor(self.__manual_duration_bar_value * width)
+                self.__duration_bar_chunk.setFixedWidth(chunk_width)
+            else:
+                # Otherwise set to full width (default behavior)
+                self.__duration_bar_chunk.setFixedWidth(width)
+
             self.__duration_bar_container.setVisible(True)
         else:
             self.__duration_bar_container.setVisible(False)
@@ -809,33 +1098,40 @@ class Toast(QDialog):
     def __install_widget_event_filter(self):
         """Install an event filter on parent"""
 
-        if Toast.__position_relative_to_widget:
+        if Toast.__position_relative_to_widget and not self.__widget_event_filter_installed:
             Toast.__position_relative_to_widget.installEventFilter(self)
+            self.__widget_event_filter_installed = True
 
     def __remove_widget_event_filter(self):
         """Remove an installed event filter on parent"""
 
-        if Toast.__position_relative_to_widget:
+        if Toast.__position_relative_to_widget and self.__widget_event_filter_installed:
             Toast.__position_relative_to_widget.removeEventFilter(self)
+            self.__widget_event_filter_installed = False
 
     def __remove_watched_widgets_event_filters(self):
         """Remove installed event filters on watched widgets"""
 
-        for widget in self.__watched_widgets:
-            widget.removeEventFilter(self)
-        self.__watched_widgets.clear()
+        if self.__watched_widgets_event_filters_installed:
+            for widget in self.__watched_widgets:
+                widget.removeEventFilter(self)
+            self.__watched_widgets.clear()
+            self.__watched_widgets_event_filters_installed = False
 
     def __install_watched_widgets_event_filters(self):
         """Install / reinstall event filters on watched widgets"""
 
-        self.__remove_watched_widgets_event_filters()
+        # Only remove if already installed
+        if self.__watched_widgets_event_filters_installed:
+            self.__remove_watched_widgets_event_filters()
 
         if Toast.__position_relative_to_widget is None:
             return
 
-        self.__watched_widgets += Utils.get_parents(Toast.__position_relative_to_widget)
+        self.__watched_widgets = Utils.get_parents(Toast.__position_relative_to_widget)
         for widget in self.__watched_widgets:
             widget.installEventFilter(self)
+        self.__watched_widgets_event_filters_installed = True
 
     def setFixedSize(self, size: QSize):
         """Set a fixed toast size
@@ -880,6 +1176,8 @@ class Toast(QDialog):
 
         if self.__used:
             return
+        if duration < 0:
+            raise ValueError("Duration must be non-negative")
         self.__duration = duration
 
     def isShowDurationBar(self) -> bool:
@@ -955,7 +1253,7 @@ class Toast(QDialog):
         if self.__used:
             return
 
-        if type(icon) == ToastIcon:
+        if isinstance(icon, ToastIcon):
             self.__icon = IconUtils.get_icon_from_enum(icon)
         else:
             self.__icon = icon
@@ -1098,7 +1396,7 @@ class Toast(QDialog):
         return self.__close_button_icon_size
 
     def setCloseButtonIconSize(self, size: QSize):
-        """Get the size of the close button icon
+        """Set the size of the close button icon
 
         :param size: new size
         """
@@ -1219,6 +1517,24 @@ class Toast(QDialog):
         if self.__used:
             return
         self.__fade_out_duration = duration
+
+    def getAnimationDirection(self) -> ToastAnimationDirection:
+        """Get the animation direction of the toast
+
+        :return: animation direction
+        """
+
+        return self.__animation_direction
+
+    def setAnimationDirection(self, direction: ToastAnimationDirection):
+        """Set the animation direction of the toast
+
+        :param direction: new animation direction
+        """
+
+        if self.__used:
+            return
+        self.__animation_direction = direction
 
     def isResetDurationOnHover(self) -> bool:
         """Get whether the duration resets on hover
@@ -1418,6 +1734,12 @@ class Toast(QDialog):
             return
         self.__duration_bar_color = color
 
+    def setDurationBarValue(self, fraction: float):
+        """Set the width of the duration bar with the specified fraction
+        :param fraction: The fraction of the total width from 0.0 to 1.0
+        """
+        self.__set_duration_bar(fraction)
+
     def getTitleFont(self) -> QFont:
         """Get the font of the title
 
@@ -1456,455 +1778,152 @@ class Toast(QDialog):
         self.__text_font = font
         self.__text_label.setFont(font)
 
-    def getMargins(self) -> QMargins:
-        """Get the margins of the toast content
+    def getTitleFontSize(self) -> int:
+        """Get the font size of the title
 
-        :return: margins
+        :return: title font size in points
         """
+        return self.__title_font.pointSize()
 
-        return self.__margins
+    def setTitleFontSize(self, size: int):
+        """Set the font size of the title
 
-    def setMargins(self, margins: QMargins):
-        """Set the margins of the toast content
-
-        :param margins: new margins
+        :param size: new title font size in points
         """
-
         if self.__used:
             return
-        self.__margins = margins
+        self.__title_font.setPointSize(size)
+        self.__title_label.setFont(self.__title_font)
 
-    def getMarginLeft(self) -> int:
-        """Get the left margin of the toast content
+    def getTextFontSize(self) -> int:
+        """Get the font size of the text
 
-        :return: left margin
+        :return: text font size in points
         """
+        return self.__text_font.pointSize()
 
-        return self.__margins.left()
+    def setTextFontSize(self, size: int):
+        """Set the font size of the text
 
+        :param size: new text font size in points
+        """
+        if self.__used:
+            return
+        self.__text_font.setPointSize(size)
+        self.__text_label.setFont(self.__text_font)
+
+    def setFontSize(self, title_size: int, text_size: int = None):
+        """Set the font size for both title and text
+
+        :param title_size: title font size in points
+        :param text_size: text font size in points (if None, uses title_size)
+        """
+        if self.__used:
+            return
+
+        if text_size is None:
+            text_size = title_size
+
+        self.setTitleFontSize(title_size)
+        self.setTextFontSize(text_size)
+
+    def setFontFamily(self, family: str):
+        """Set the font family for both title and text
+
+        :param family: font family name (e.g., 'Arial', 'Times New Roman')
+        """
+        if self.__used:
+            return
+
+        self.__title_font.setFamily(family)
+        self.__text_font.setFamily(family)
+        self.__title_label.setFont(self.__title_font)
+        self.__text_label.setFont(self.__text_font)
+
+    def getTitleFontFamily(self) -> str:
+        """Get the font family of the title
+
+        :return: title font family
+        """
+        return self.__title_font.family()
+
+    def getTextFontFamily(self) -> str:
+        """Get the font family of the text
+
+        :return: text font family
+        """
+        return self.__text_font.family()
+
+    # ========== Modern Margin API (Replaces 50 individual methods) ==========
+
+    def setMargins(self, margins, margin_type: str = 'content'):
+        """Set margins with flexible input types
+
+        :param margins: Can be QMargins, int (all sides), tuple (left,top,right,bottom), or dict
+        :param margin_type: 'content', 'icon', 'icon_section', 'text_section', 'close_button'
+
+        Examples:
+            toast.setMargins(20)  # All sides 20px
+            toast.setMargins((10, 5, 10, 5))  # left, top, right, bottom
+            toast.setMargins((15, 10))  # horizontal, vertical
+            toast.setMargins({'left': 20, 'right': 10})  # Partial update
+            toast.setMargins(QMargins(10, 5, 10, 5))  # QMargins object
+            toast.setMargins(15, 'icon')  # Icon margins
+        """
+        self.margins.set(margins, margin_type)
+
+    def getMargins(self, margin_type: str = 'content') -> QMargins:
+        """Get margins for specified type
+
+        :param margin_type: 'content', 'icon', 'icon_section', 'text_section', 'close_button'
+        :return: QMargins object
+        """
+        return self.margins.get(margin_type)
+
+    def adjustMargins(self, margin_type: str = 'content', **kwargs):
+        """Adjust specific sides of margins
+
+        :param margin_type: Type of margin to adjust
+        :param kwargs: left, top, right, bottom values
+
+        Examples:
+            toast.adjustMargins(left=20, right=10)  # Adjust content margins
+            toast.adjustMargins('icon', top=5, bottom=5)  # Adjust icon margins
+        """
+        self.margins.adjust(margin_type, **kwargs)
+
+    # Legacy compatibility methods (simplified)
     def setMarginLeft(self, margin: int):
-        """Set the left margin of the toast content
-
-        :param margin: new left margin
-        """
-
-        if self.__used:
-            return
-        self.__margins.setLeft(margin)
-
-    def getMarginTop(self) -> int:
-        """Get the top margin of the toast content
-
-        :return: top margin
-        """
-
-        return self.__margins.top()
+        """Set left margin of content (legacy compatibility)"""
+        self.adjustMargins(left=margin)
 
     def setMarginTop(self, margin: int):
-        """Set the top margin of the toast content
-
-        :param margin: new top margin
-        """
-
-        if self.__used:
-            return
-        self.__margins.setTop(margin)
-
-    def getMarginRight(self) -> int:
-        """Get the right margin of the toast content
-
-        :return: right margin
-        """
-
-        return self.__margins.right()
+        """Set top margin of content (legacy compatibility)"""
+        self.adjustMargins(top=margin)
 
     def setMarginRight(self, margin: int):
-        """Set the right margin of the toast content
-
-        :param margin: new right margin
-        """
-
-        if self.__used:
-            return
-        self.__margins.setRight(margin)
-
-    def getMarginBottom(self) -> int:
-        """Get the bottom margin of the toast content
-
-        :return: bottom margin
-        """
-
-        return self.__margins.bottom()
+        """Set right margin of content (legacy compatibility)"""
+        self.adjustMargins(right=margin)
 
     def setMarginBottom(self, margin: int):
-        """Set the bottom margin of the toast content
-
-        :param margin: new bottom margin
-        """
-
-        if self.__used:
-            return
-        self.__margins.setBottom(margin)
-
-    def getIconMargins(self) -> QMargins:
-        """Get the margins of the icon
-
-        :return: margins
-        """
-
-        return self.__icon_margins
-
-    def setIconMargins(self, margins: QMargins):
-        """Set the margins of the icon
-
-        :param margins: new margins
-        """
-
-        if self.__used:
-            return
-        self.__icon_margins = margins
-
-    def getIconMarginLeft(self) -> int:
-        """Get the left margin of the icon
-
-        :return: left margin
-        """
-
-        return self.__icon_margins.left()
-
-    def setIconMarginLeft(self, margin: int):
-        """Set the left margin of the icon
-
-        :param margin: new left margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_margins.setLeft(margin)
-
-    def getIconMarginTop(self) -> int:
-        """Get the top margin of the icon
-
-        :return: top margin
-        """
-
-        return self.__icon_margins.top()
-
-    def setIconMarginTop(self, margin: int):
-        """Set the top margin of the icon
-
-        :param margin: new top margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_margins.setTop(margin)
-
-    def getIconMarginRight(self) -> int:
-        """Get the right margin of the icon
-
-        :return: right margin
-        """
-
-        return self.__icon_margins.right()
-
-    def setIconMarginRight(self, margin: int):
-        """Set the right margin of the icon
-
-        :param margin: new right margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_margins.setRight(margin)
-
-    def getIconMarginBottom(self) -> int:
-        """Get the bottom margin of the icon
-
-        :return: bottom margin
-        """
-
-        return self.__icon_margins.bottom()
-
-    def setIconMarginBottom(self, margin: int):
-        """Set the bottom margin of the icon
-
-        :param margin: new bottom margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_margins.setBottom(margin)
-
-    def getIconSectionMargins(self) -> QMargins:
-        """Get the margins of the icon section
-
-        :return: margins
-        """
-
-        return self.__icon_section_margins
-
-    def setIconSectionMargins(self, margins: QMargins):
-        """Set the margins of the icon section
-
-        :param margins: new margins
-        """
-
-        if self.__used:
-            return
-        self.__icon_section_margins = margins
-
-    def getIconSectionMarginLeft(self) -> int:
-        """Get the left margin of the icon section
-
-        :return: left margin
-        """
-
-        return self.__icon_section_margins.left()
-
-    def setIconSectionMarginLeft(self, margin: int):
-        """Set the left margin of the icon section
-
-        :param margin: new left margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_section_margins.setLeft(margin)
-
-    def getIconSectionMarginTop(self) -> int:
-        """Get the top margin of the icon section
-
-        :return: top margin
-        """
-
-        return self.__icon_section_margins.top()
-
-    def setIconSectionMarginTop(self, margin: int):
-        """Set the top margin of the icon section
-
-        :param margin: new top margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_section_margins.setTop(margin)
-
-    def getIconSectionMarginRight(self) -> int:
-        """Get the right margin of the icon section
-
-        :return: right margin
-        """
-
-        return self.__icon_section_margins.right()
-
-    def setIconSectionMarginRight(self, margin: int):
-        """Set the right margin of the icon section
-
-        :param margin: new right margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_section_margins.setRight(margin)
-
-    def getIconSectionMarginBottom(self) -> int:
-        """Get the bottom margin of the icon section
-
-        :return: bottom margin
-        """
-
-        return self.__icon_section_margins.bottom()
-
-    def setIconSectionMarginBottom(self, margin: int):
-        """Set the bottom margin of the icon section
-
-        :param margin: new bottom margin
-        """
-
-        if self.__used:
-            return
-        self.__icon_section_margins.setBottom(margin)
-
-    def getTextSectionMargins(self) -> QMargins:
-        """Get the margins of the text section
-
-        :return: margins
-        """
-
-        return self.__text_section_margins
-
-    def setTextSectionMargins(self, margins: QMargins):
-        """Set the margins of the text section
-
-        :param margins: new margins
-        """
-
-        if self.__used:
-            return
-        self.__text_section_margins = margins
-
-    def getTextSectionMarginLeft(self) -> int:
-        """Get the left margin of the text section
-
-        :return: left margin
-        """
-
-        return self.__text_section_margins.left()
-
-    def setTextSectionMarginLeft(self, margin: int):
-        """Set the left margin of the text section
-
-        :param margin: new left margin
-        """
-
-        if self.__used:
-            return
-        self.__text_section_margins.setLeft(margin)
-
-    def getTextSectionMarginTop(self) -> int:
-        """Get the top margin of the text section
-
-        :return: top margin
-        """
-
-        return self.__text_section_margins.top()
-
-    def setTextSectionMarginTop(self, margin: int):
-        """Set the top margin of the text section
-
-        :param margin: new top margin
-        """
-
-        if self.__used:
-            return
-        self.__text_section_margins.setTop(margin)
-
-    def getTextSectionMarginRight(self) -> int:
-        """Get the right margin of the text section
-
-        :return: right margin
-        """
-
-        return self.__text_section_margins.right()
-
-    def setTextSectionMarginRight(self, margin: int):
-        """Set the right margin of the text section
-
-        :param margin: new right margin
-        """
-
-        if self.__used:
-            return
-        self.__text_section_margins.setRight(margin)
-
-    def getTextSectionMarginBottom(self) -> int:
-        """Get the bottom margin of the text section
-
-        :return: bottom margin
-        """
-
-        return self.__text_section_margins.bottom()
-
-    def setTextSectionMarginBottom(self, margin: int):
-        """Set the bottom margin of the text section
-
-        :param margin: new bottom margin
-        """
-
-        if self.__used:
-            return
-        self.__text_section_margins.setBottom(margin)
-
-    def getCloseButtonMargins(self) -> QMargins:
-        """Get the margins of the close button
-
-        :return: margins
-        """
-
-        return self.__close_button_margins
-
-    def setCloseButtonMargins(self, margins: QMargins):
-        """Set the margins of the close button
-
-        :param margins: new margins
-        """
-
-        if self.__used:
-            return
-        self.__close_button_margins = margins
-
-    def getCloseButtonMarginLeft(self) -> int:
-        """Get the left margin of the close button
-
-        :return: left margin
-        """
-
-        return self.__close_button_margins.left()
-
-    def setCloseButtonMarginLeft(self, margin: int):
-        """Set the left margin of the close button
-
-        :param margin: new left margin
-        """
-
-        if self.__used:
-            return
-        self.__close_button_margins.setLeft(margin)
-
-    def getCloseButtonMarginTop(self) -> int:
-        """Get the top margin of the close button
-
-        :return: top margin
-        """
-
-        return self.__close_button_margins.top()
-
-    def setCloseButtonMarginTop(self, margin: int):
-        """Set the top margin of the close button
-
-        :param margin: new top margin
-        """
-
-        if self.__used:
-            return
-        self.__close_button_margins.setTop(margin)
-
-    def getCloseButtonMarginRight(self) -> int:
-        """Get the right margin of the close button
-
-        :return: right margin
-        """
-
-        return self.__close_button_margins.right()
-
-    def setCloseButtonMarginRight(self, margin: int):
-        """Set the right margin of the close button
-
-        :param margin: new right margin
-        """
-
-        if self.__used:
-            return
-        self.__close_button_margins.setRight(margin)
-
-    def getCloseButtonMarginBottom(self) -> int:
-        """Get the bottom margin of the close button
-
-        :return: bottom margin
-        """
-
-        return self.__close_button_margins.bottom()
-
-    def setCloseButtonMarginBottom(self, margin: int):
-        """Set the bottom margin of the close button
-
-        :param margin: new bottom margin
-        """
-
-        if self.__used:
-            return
-        self.__close_button_margins.setBottom(margin)
+        """Set bottom margin of content (legacy compatibility)"""
+        self.adjustMargins(bottom=margin)
+
+    def getMarginLeft(self) -> int:
+        """Get left margin of content (legacy compatibility)"""
+        return self.getMargins().left()
+
+    def getMarginTop(self) -> int:
+        """Get top margin of content (legacy compatibility)"""
+        return self.getMargins().top()
+
+    def getMarginRight(self) -> int:
+        """Get right margin of content (legacy compatibility)"""
+        return self.getMargins().right()
+
+    def getMarginBottom(self) -> int:
+        """Get bottom margin of content (legacy compatibility)"""
+        return self.getMargins().bottom()
 
     def getTextSectionSpacing(self) -> int:
         """Get the spacing between the title and the text
@@ -1923,6 +1942,22 @@ class Toast(QDialog):
         if self.__used:
             return
         self.__text_section_spacing = spacing
+
+    def isMultiline(self) -> bool:
+        """Get whether multiline text is enabled
+        :return: whether multiline text is enabled
+        """
+
+        return self.__multiline
+
+    def setMultiline(self, on: bool):
+        """Set whether multiline text should be enabled
+        :param on: whether multiline text should be enabled
+        """
+
+        if self.__used:
+            return
+        self.__multiline = on
 
     def applyPreset(self, preset: ToastPreset):
         """Apply a style preset to the toast
@@ -1981,32 +2016,44 @@ class Toast(QDialog):
     def __update_stylesheet(self):
         """Update the stylesheet of the toast"""
 
-        self.__toast_widget.setStyleSheet('background: {};'
-                                          'border-radius: {}px;'
-                                          .format(self.__background_color.name(),
-                                                  self.__border_radius))
+        # Generate cache keys for each stylesheet
+        toast_key = f"toast_{self.__background_color.name()}_{self.__border_radius}"
+        duration_bar_key = f"duration_bar_{self.__duration_bar_color.red()}_{self.__duration_bar_color.green()}_{self.__duration_bar_color.blue()}_{self.__border_radius}"
+        duration_bar_chunk_key = f"duration_bar_chunk_{self.__duration_bar_color.red()}_{self.__duration_bar_color.green()}_{self.__duration_bar_color.blue()}_{self.__border_radius}_{self.__duration == 0}"
+        icon_separator_key = f"icon_separator_{self.__icon_separator_color.name()}"
+        title_key = f"title_{self.__title_color.name()}"
+        text_key = f"text_{self.__text_color.name()}"
 
-        self.__duration_bar.setStyleSheet('background: rgba({}, {}, {}, 100);'
-                                          'border-radius: {}px;'
-                                          .format(self.__duration_bar_color.red(),
-                                                  self.__duration_bar_color.green(),
-                                                  self.__duration_bar_color.blue(),
-                                                  self.__border_radius))
+        # Toast widget stylesheet
+        if toast_key not in self.__cached_stylesheets:
+            self.__cached_stylesheets[toast_key] = f'background: {self.__background_color.name()};border-radius: {self.__border_radius}px;'
+        self.__toast_widget.setStyleSheet(self.__cached_stylesheets[toast_key])
 
-        self.__duration_bar_chunk.setStyleSheet('background: rgba({}, {}, {}, 255);'
-                                                'border-bottom-left-radius: {}px;'
-                                                'border-bottom-right-radius: {}px;'
-                                                .format(self.__duration_bar_color.red(),
-                                                        self.__duration_bar_color.green(),
-                                                        self.__duration_bar_color.blue(),
-                                                        self.__border_radius,
-                                                        self.__border_radius if self.__duration == 0 else 0))
+        # Duration bar stylesheet
+        if duration_bar_key not in self.__cached_stylesheets:
+            self.__cached_stylesheets[duration_bar_key] = f'background: rgba({self.__duration_bar_color.red()}, {self.__duration_bar_color.green()}, {self.__duration_bar_color.blue()}, 100);border-radius: {self.__border_radius}px;'
+        self.__duration_bar.setStyleSheet(self.__cached_stylesheets[duration_bar_key])
 
-        self.__icon_separator.setStyleSheet('background: {};'
-                                            .format(self.__icon_separator_color.name()))
+        # Duration bar chunk stylesheet
+        if duration_bar_chunk_key not in self.__cached_stylesheets:
+            right_radius = self.__border_radius if self.__duration == 0 else 0
+            self.__cached_stylesheets[duration_bar_chunk_key] = f'background: rgba({self.__duration_bar_color.red()}, {self.__duration_bar_color.green()}, {self.__duration_bar_color.blue()}, 255);border-bottom-left-radius: {self.__border_radius}px;border-bottom-right-radius: {right_radius}px;'
+        self.__duration_bar_chunk.setStyleSheet(self.__cached_stylesheets[duration_bar_chunk_key])
 
-        self.__title_label.setStyleSheet('color: {};'.format(self.__title_color.name()))
-        self.__text_label.setStyleSheet('color: {};'.format(self.__text_color.name()))
+        # Icon separator stylesheet
+        if icon_separator_key not in self.__cached_stylesheets:
+            self.__cached_stylesheets[icon_separator_key] = f'background: {self.__icon_separator_color.name()};'
+        self.__icon_separator.setStyleSheet(self.__cached_stylesheets[icon_separator_key])
+
+        # Title label stylesheet
+        if title_key not in self.__cached_stylesheets:
+            self.__cached_stylesheets[title_key] = f'color: {self.__title_color.name()};'
+        self.__title_label.setStyleSheet(self.__cached_stylesheets[title_key])
+
+        # Text label stylesheet
+        if text_key not in self.__cached_stylesheets:
+            self.__cached_stylesheets[text_key] = f'color: {self.__text_color.name()};'
+        self.__text_label.setStyleSheet(self.__cached_stylesheets[text_key])
 
     @staticmethod
     def __update_currently_showing_position_xy(animate: bool = True):
@@ -2303,7 +2350,7 @@ class Toast(QDialog):
         Toast.__maximum_on_screen = 3
         Toast.__spacing = 10
         Toast.__offset_x = 20
-        Toast.__offset_y = 45
+        Toast.__offset_y = 50
         Toast.__position_relative_to_widget = None
         Toast.__move_position_with_widget = True
         Toast.__always_on_main_screen = False
