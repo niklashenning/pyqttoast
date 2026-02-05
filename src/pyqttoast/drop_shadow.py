@@ -1,6 +1,6 @@
 from qtpy.QtWidgets import QWidget
 from qtpy.QtCore import QSize
-from .os_utils import OSUtils
+from .utils import Utils
 
 
 class DropShadow(QWidget):
