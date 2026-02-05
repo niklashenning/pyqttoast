@@ -30,9 +30,8 @@ class DropShadow(QWidget):
         self.layer_5.setObjectName('drop-shadow-layer-5')
 
         # Apply stylesheet
-        self.setStyleSheet(
-            open(Utils.get_current_directory() + '/css/drop_shadow.css').read()
-        )
+        with open(OSUtils.get_current_directory() + '/css/drop_shadow.css') as f:
+            self.setStyleSheet(f.read())
 
     def resize(self, size: QSize):
         """Resize the drop shadow widget
